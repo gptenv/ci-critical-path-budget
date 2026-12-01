@@ -1,0 +1,36 @@
+{
+  "request": {
+    "jobs": [
+      {
+        "id": "build",
+        "seconds": 40,
+        "after": []
+      },
+      {
+        "id": "lint",
+        "seconds": 20,
+        "after": []
+      },
+      {
+        "id": "test",
+        "seconds": 80,
+        "after": [
+          "build",
+          "lint"
+        ]
+      }
+    ]
+  },
+  "result": {
+    "seconds": 120,
+    "path": [
+      "build",
+      "test"
+    ],
+    "slack_seconds": {
+      "build": 0,
+      "lint": 20,
+      "test": 0
+    }
+  }
+}
