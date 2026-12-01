@@ -10,6 +10,7 @@ import { z } from 'zod';
 const base = 'eip155:8453';
 const price = '0.04';
 const usdc = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+const outputSchema = { type:'object' };
 const escapeHTML = value => value.replace(/[&<>"']/g, char => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;',
 })[char]);
@@ -29,9 +30,6 @@ const pathsFor = slug => ({
 
 export function createApp(services, { facilitatorUrl = 'https://facilitator.payai.network' } = {}) {
   const app = new Hono();
-  const scheme = new ExactEvmScheme();
-  const server = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl }))
-    .register(base, scheme).registerExtension(bazaarResourceServerExtension);
   const address = c => /^0x[0-9a-f]{40}$/i.test(c.env?.PAY_TO ?? '') ? c.env.PAY_TO : null;
   const absolute = (c, path) => new URL(path, c.req.url).href;
   const entries = services.map(service => {
@@ -41,6 +39,22 @@ export function createApp(services, { facilitatorUrl = 'https://facilitator.paya
     const result = service.run(service.schema.parse(service.example));
     return { service, paths, input, result };
   });
+  let payment;
+  let configuredAddress;
+  function middlewareFor(payTo) {
+    if (configuredAddress === payTo) return payment;
+    const server = new x402ResourceServer(new HTTPFacilitatorClient({url:facilitatorUrl}))
+      .register(base,new ExactEvmScheme()).registerExtension(bazaarResourceServerExtension);
+    const routes = Object.fromEntries(entries.map(({service,paths,input,result})=>['POST '+paths.paid,{
+      accepts:{scheme:'exact',network:base,payTo,price:'$'+price,maxTimeoutSeconds:60},
+      description:service.description,mimeType:'application/json',serviceName:service.name,
+      extensions:declareDiscoveryExtension({bodyType:'json',inputSchema:input,input:service.example,
+        output:{schema:outputSchema,example:result}}),
+    }]));
+    payment = paymentMiddleware(routes,server);
+    configuredAddress = payTo;
+    return payment;
+  }
   const descriptor = (c, { service, paths }) => ({
     url: absolute(c, paths.paid),
     method: 'POST',
@@ -54,6 +68,20 @@ export function createApp(services, { facilitatorUrl = 'https://facilitator.paya
     accepts: address(c) ? [{ scheme:'exact', network:base, asset:usdc, amount:'40000',
       payTo:address(c), maxTimeoutSeconds:60, extra:{ name:'USD Coin', version:'2' } }] : [],
   });
+  const openAPI = (c, items, title, description) => ({
+    openapi:'3.1.0',
+    info:{title,version:'1.0.0',description,contact:{email:'jeremy@jeremycarter.ca'}},
+    servers:[{url:new URL(c.req.url).origin}],
+    paths:Object.fromEntries(items.map(({service,paths,input,result})=>[paths.paid,{post:{
+      operationId:service.slug.replaceAll('-','_'),
+      summary:service.description,
+      'x-payment-info':{protocols:[{x402:{}}],price:{mode:'fixed',currency:'USD',amount:price}},
+      requestBody:{required:true,content:{'application/json':{schema:input,example:service.example}}},
+      responses:{200:{description:'Service result',content:{'application/json':{schema:outputSchema,example:result}}},
+        400:{description:'Invalid request'},402:{description:'x402 exact payment required on Base'},
+        503:{description:'Payment unavailable'}},
+    }}])),
+  });
 
   app.get('/health', c => c.json({ status:'ok', services:entries.length }));
   app.get('/', c => landing(c, 'gptenv x402 services',
@@ -61,14 +89,39 @@ export function createApp(services, { facilitatorUrl = 'https://facilitator.paya
       + '<p><a href="/.well-known/x402">x402 catalog</a> · <a href="mailto:jeremy@jeremycarter.ca">Support</a></p><ul>'
       + entries.map(({ service, paths }) => '<li><a href="' + paths.root + '">' + escapeHTML(service.name)
         + '</a> — ' + escapeHTML(service.description) + '</li>').join('') + '</ul>'));
-  app.get('/.well-known/x402', c => c.json({ x402Version:2, name:'gptenv x402 services',
-    resources:entries.map(entry => descriptor(c, entry)) }, address(c) ? 200 : 503));
+  const publishCatalog = c => c.json({ x402Version:2, name:'gptenv x402 services',
+    resources:entries.map(entry => descriptor(c, entry)) }, address(c) ? 200 : 503);
+  app.get('/.well-known/x402', publishCatalog);
+  app.get('/.well-known/x402.json', publishCatalog);
+  app.get('/openapi.json', c => c.json(openAPI(c, entries, 'gptenv x402 services',
+    'Independent pay-per-call tools for operations, software, research, data and media workflows.')));
+  app.get('/.well-known/paycheck.json', c => address(c) ? c.json({
+    payTo:[address(c)],
+    requests:Object.fromEntries(entries.map(({service,paths})=>[paths.paid,{
+      method:'POST',headers:{'Content-Type':'application/json'},body:service.example,
+    }])),
+  }) : c.json({error:'Payment configuration unavailable.'},503));
+  app.get('/robots.txt', c => c.text('Sitemap: ' + absolute(c,'/sitemap.txt') + '\n'));
+  app.get('/sitemap.txt', c => c.text(['/',...entries.map(entry=>entry.paths.root)].map(path=>absolute(c,path)).join('\n')+'\n'));
+  app.get('/:proof{[a-f0-9]+\\.txt}', c => {
+    const key=c.env?.INDEXNOW_KEY;
+    if (!/^[a-f0-9]{32}$/.test(key??'') || c.req.param('proof')!==key+'.txt') return c.notFound();
+    return c.text(key+'\n',200,{'Cache-Control':'no-store'});
+  });
+  app.get('/llms.txt', c => c.text([
+    '# gptenv x402 services',
+    '',
+    '> Each custom call costs 0.04 USDC on Base. Use the worked example to check the request and result before approving payment.',
+    '',
+    '- [Full x402 catalog](' + absolute(c,'/.well-known/x402') + ')',
+    '- [Full OpenAPI document](' + absolute(c,'/openapi.json') + ')',
+    '',
+    ...entries.map(({service,paths})=>'- ['+service.name+']('+absolute(c,paths.root)+'): '+service.description),
+    '',
+  ].join('\n')));
 
   for (const entry of entries) {
-    const { service, paths, input, result } = entry;
-    let payment;
-    let configuredAddress;
-    const output = { type:'object' };
+    const { service, paths, result } = entry;
     app.use(paths.paid, cors({ allowMethods:['POST'], allowHeaders:['Content-Type','Payment-Signature'],
       exposeHeaders:['Payment-Required','Payment-Response'] }));
     app.use(paths.paid, bodyLimit({ maxSize:131072 }));
@@ -81,21 +134,7 @@ export function createApp(services, { facilitatorUrl = 'https://facilitator.paya
     app.get(paths.example, c => c.json({ request:service.example, result }));
     app.get(paths.root + '/.well-known/x402', c => c.json({ x402Version:2,
       name:service.name, resources:[descriptor(c, entry)] }, address(c) ? 200 : 503));
-    app.get(paths.spec, c => c.json({
-      openapi:'3.1.0',
-      info:{ title:service.name, version:'1.0.0', description:service.description,
-        contact:{email:'jeremy@jeremycarter.ca'} },
-      servers:[{url:new URL(c.req.url).origin}],
-      paths:{[paths.paid]:{post:{
-        operationId:service.slug.replaceAll('-','_'),
-        summary:service.description,
-        'x-payment-info':{protocols:[{x402:{}}],price:{mode:'fixed',currency:'USD',amount:price}},
-        requestBody:{required:true,content:{'application/json':{schema:input,example:service.example}}},
-        responses:{200:{description:'Service result',content:{'application/json':{schema:output,example:result}}},
-          400:{description:'Invalid request'},402:{description:'x402 exact payment required on Base'},
-          503:{description:'Payment unavailable'}},
-      }}},
-    }));
+    app.get(paths.spec, c => c.json(openAPI(c,[entry],service.name,service.description)));
     app.get(paths.paid, c => c.json({ error:'Use POST with a JSON request.',
       example_url:absolute(c, paths.example), openapi_url:absolute(c, paths.spec) }, 405, {Allow:'POST'}));
     app.post(paths.paid, async (c, next) => {
@@ -109,16 +148,7 @@ export function createApp(services, { facilitatorUrl = 'https://facilitator.paya
           return c.json({error:error instanceof z.ZodError ? 'Request does not match the OpenAPI input schema.' : error.message},400);
         }
       }
-      if (configuredAddress !== payTo) {
-        payment = paymentMiddleware({['POST ' + paths.paid]:{
-          accepts:{scheme:'exact',network:base,payTo,price:'$'+price,maxTimeoutSeconds:60},
-          description:service.description, mimeType:'application/json', serviceName:service.name,
-          extensions:declareDiscoveryExtension({bodyType:'json',inputSchema:input,input:service.example,
-            output:{schema:output,example:result}}),
-        }},server);
-        configuredAddress = payTo;
-      }
-      const response = await payment(c, next);
+      const response = await middlewareFor(payTo)(c, next);
       if (response?.status === 402 && response.headers.has('payment-required')) {
         const headers = new Headers(response.headers);
         headers.set('Content-Type','application/json; charset=utf-8');
