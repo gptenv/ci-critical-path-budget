@@ -1,0 +1,8 @@
+{
+  "total_count": 3,
+  "jobs": [
+    { "name": "Compile", "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:40Z" },
+    { "name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:20Z" },
+    { "name": "Run tests", "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:40Z", "completed_at": "2026-01-01T00:02:00Z" }
+  ]
+}

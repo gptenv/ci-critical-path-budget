@@ -1,0 +1,5 @@
+[
+  { "name": "Compile", "id": "build", "after": [] },
+  { "name": "Lint", "id": "lint", "after": [] },
+  { "name": "Run tests", "id": "test", "after": ["build", "lint"] }
+]
